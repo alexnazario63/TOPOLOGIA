@@ -1,0 +1,225 @@
+name: Deploy Topolograph
+
+on:
+  workflow_dispatch:
+
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/deploy-topolograph.yml"
+
+concurrency:
+  group: topolograph-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy on Docker server
+
+    runs-on:
+      - self-hosted
+      - linux
+      - x64
+      - topolograph
+
+    timeout-minutes: 20
+
+    env:
+      DEPLOY_DIR: /opt/topolograph
+
+      TOPOLOGRAPH_PORT: ${{ vars.TOPOLOGRAPH_PORT || '8080' }}
+      MCP_PORT: ${{ vars.MCP_PORT || '8000' }}
+
+      MONGODB_DATABASE: admin
+      MONGODB_USERNAME: admin
+      MONGODB_PASSWORD: ${{ secrets.MONGODB_PASSWORD }}
+      MONGODB_HOSTNAME: mongodb
+
+      TOPOLOGRAPH_WEB_API_USERNAME_EMAIL: ${{ secrets.TOPOLOGRAPH_WEB_API_USERNAME_EMAIL }}
+      TOPOLOGRAPH_WEB_API_PASSWORD: ${{ secrets.TOPOLOGRAPH_WEB_API_PASSWORD }}
+      TOPOLOGRAPH_WEB_API_AUTHORISED_NETWORKS: ${{ secrets.TOPOLOGRAPH_WEB_API_AUTHORISED_NETWORKS || '127.0.0.1/32' }}
+
+      NAPALM_USERNAME: ${{ secrets.NAPALM_USERNAME }}
+      NAPALM_PASSWORD: ${{ secrets.NAPALM_PASSWORD }}
+      NAPALM_PORT: ${{ vars.NAPALM_PORT || '22' }}
+
+      DNS: ${{ vars.DNS || '1.1.1.1' }}
+
+      NETBOX_URL: ${{ vars.NETBOX_URL }}
+      NETBOX_RO_TOKEN: ${{ secrets.NETBOX_RO_TOKEN }}
+
+    steps:
+      - name: Validate required secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REQUIRED_VARIABLES=(
+            MONGODB_PASSWORD
+            TOPOLOGRAPH_WEB_API_USERNAME_EMAIL
+            TOPOLOGRAPH_WEB_API_PASSWORD
+          )
+
+          for VARIABLE in "${REQUIRED_VARIABLES[@]}"; do
+            if [[ -z "${!VARIABLE:-}" ]]; then
+              echo "::error::Required secret $VARIABLE is not configured."
+              exit 1
+            fi
+          done
+
+      - name: Download Topolograph deployment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! -d "$DEPLOY_DIR/.git" ]]; then
+            rm -rf "$DEPLOY_DIR"
+
+            git clone \
+              --depth 1 \
+              --branch master \
+              https://github.com/Vadims06/topolograph-docker.git \
+              "$DEPLOY_DIR"
+          else
+            git -C "$DEPLOY_DIR" fetch \
+              --depth 1 \
+              origin master
+
+            git -C "$DEPLOY_DIR" reset \
+              --hard FETCH_HEAD
+
+            git -C "$DEPLOY_DIR" clean \
+              -fdx
+          fi
+
+      - name: Create protected environment file
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          variable_names = [
+              "TOPOLOGRAPH_PORT",
+              "MCP_PORT",
+              "MONGODB_DATABASE",
+              "MONGODB_USERNAME",
+              "MONGODB_PASSWORD",
+              "MONGODB_HOSTNAME",
+              "TOPOLOGRAPH_WEB_API_USERNAME_EMAIL",
+              "TOPOLOGRAPH_WEB_API_PASSWORD",
+              "TOPOLOGRAPH_WEB_API_AUTHORISED_NETWORKS",
+              "NAPALM_USERNAME",
+              "NAPALM_PASSWORD",
+              "NAPALM_PORT",
+              "DNS",
+              "NETBOX_URL",
+              "NETBOX_RO_TOKEN",
+          ]
+
+          deploy_dir = Path(os.environ["DEPLOY_DIR"])
+          env_file = deploy_dir / ".env"
+
+          with env_file.open("w", encoding="utf-8") as file:
+              for variable_name in variable_names:
+                  value = os.environ.get(variable_name, "")
+                  file.write(
+                      f"{variable_name}={json.dumps(value)}\n"
+                  )
+          PY
+
+          chmod 600 "$DEPLOY_DIR/.env"
+
+      - name: Protect MongoDB port
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$DEPLOY_DIR"
+
+          # O compose oficial publica a porta 27017.
+          # Esta alteração limita o MongoDB ao próprio servidor.
+          if grep -qE '^[[:space:]]*-[[:space:]]*27017:27017[[:space:]]*$' docker-compose.yml; then
+            sed -i -E \
+              's|^([[:space:]]*)-[[:space:]]*27017:27017[[:space:]]*$|\1- "127.0.0.1:27017:27017"|' \
+              docker-compose.yml
+          fi
+
+      - name: Validate Docker Compose
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$DEPLOY_DIR"
+          docker compose config --quiet
+
+      - name: Pull container images
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$DEPLOY_DIR"
+
+          docker compose pull \
+            flask \
+            mongodb \
+            mcp-server \
+            flask-create-creds-from-env
+
+      - name: Start Topolograph
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$DEPLOY_DIR"
+
+          docker compose up \
+            --detach \
+            --build \
+            --remove-orphans
+
+      - name: Check containers
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$DEPLOY_DIR"
+          docker compose ps --all
+
+      - name: Verify web interface
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$DEPLOY_DIR"
+
+          for ATTEMPT in $(seq 1 36); do
+            if curl \
+              --fail \
+              --silent \
+              --show-error \
+              --max-time 5 \
+              "http://127.0.0.1:${TOPOLOGRAPH_PORT}/" \
+              > /dev/null; then
+
+              echo "Topolograph is available on port ${TOPOLOGRAPH_PORT}."
+              exit 0
+            fi
+
+            echo "Waiting for Topolograph: attempt ${ATTEMPT}/36"
+            sleep 5
+          done
+
+          echo "::error::Topolograph did not become available."
+
+          docker compose ps --all
+          docker compose logs --tail=200
+
+          exit 1
